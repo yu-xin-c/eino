@@ -281,6 +281,8 @@ type TypedFailoverContext[M adk.MessageType] struct {
 // FailoverContext is a backward-compatible alias for TypedFailoverContext specialized with *schema.Message.
 type FailoverContext = TypedFailoverContext[*schema.Message]
 
+const defaultPreserveUserMessagesMaxTokens = 30000
+
 // NewTyped creates a generic summarization middleware that automatically summarizes
 // conversation history when trigger conditions are met.
 //
@@ -329,7 +331,11 @@ func (m *TypedMiddleware[M]) Summarize(ctx context.Context, state *adk.TypedChat
 
 	finalizeCtx := context.WithValue(ctx, ctxKeyModelInput{}, modelInput)
 
-	_, finalMsgs, err := m.finalizeSummary(finalizeCtx, beforeState.Messages, rawSummary)
+	finalizer := m.cfg.Finalize
+	if finalizer == nil {
+		finalizer = buildInternalFinalizer(m.cfg)
+	}
+	finalMsgs, err := finalizer(finalizeCtx, beforeState.Messages, rawSummary)
 	if err != nil {
 		return nil, err
 	}
@@ -382,52 +388,6 @@ func (m *TypedMiddleware[M]) BeforeModelRewriteState(ctx context.Context, state 
 	return ctx, &afterState, nil
 }
 
-func (m *TypedMiddleware[M]) finalizeSummary(ctx context.Context, originalMsgs []M, rawSummary M) (context.Context, []M, error) {
-	var summaryContent string
-	switch r := any(rawSummary).(type) {
-	case *schema.Message:
-		var parts []string
-		for _, part := range r.AssistantGenMultiContent {
-			if part.Type == schema.ChatMessagePartTypeText && part.Text != "" {
-				parts = append(parts, part.Text)
-			}
-		}
-		if len(parts) > 0 {
-			summaryContent = strings.Join(parts, "\n")
-		} else {
-			summaryContent = r.Content
-		}
-	case *schema.AgenticMessage:
-		var parts []string
-		for _, block := range r.ContentBlocks {
-			if block != nil && block.AssistantGenText != nil {
-				parts = append(parts, block.AssistantGenText.Text)
-			}
-		}
-		summaryContent = strings.Join(parts, "\n")
-	}
-
-	systemMsgs, contextMsgs := m.splitSystemAndContextMsgs(originalMsgs)
-
-	var finalMsgs []M
-	var err error
-	if m.cfg.Finalize != nil {
-		finalMsgs, err = m.cfg.Finalize(ctx, originalMsgs, rawSummary)
-		if err != nil {
-			return nil, nil, err
-		}
-	} else {
-		summary := newTypedSummaryMessage[M](summaryContent)
-		processed, pErr := m.postProcessSummary(ctx, contextMsgs, summary)
-		if pErr != nil {
-			return nil, nil, pErr
-		}
-		finalMsgs = append(systemMsgs, processed)
-	}
-
-	return ctx, finalMsgs, nil
-}
-
 func (m *TypedMiddleware[M]) shouldSummarize(ctx context.Context, input *TypedTokenCounterInput[M]) (bool, error) {
 	if m.cfg.Trigger != nil && m.cfg.Trigger.ContextMessages > 0 {
 		if len(input.Messages) > m.cfg.Trigger.ContextMessages {
@@ -438,22 +398,22 @@ func (m *TypedMiddleware[M]) shouldSummarize(ctx context.Context, input *TypedTo
 	if err != nil {
 		return false, fmt.Errorf("failed to count tokens: %w", err)
 	}
-	return tokens > m.getTriggerContextTokens(), nil
+	return tokens > getTriggerContextTokens(m.cfg), nil
 }
 
-func (m *TypedMiddleware[M]) getTriggerContextTokens() int {
+func getTriggerContextTokens[M adk.MessageType](cfg *TypedConfig[M]) int {
 	const defaultTriggerContextTokens = 160000
-	if m.cfg.Trigger != nil {
-		return m.cfg.Trigger.ContextTokens
+	if cfg.Trigger != nil {
+		return cfg.Trigger.ContextTokens
 	}
 	return defaultTriggerContextTokens
 }
 
-func (m *TypedMiddleware[M]) getUserMessageContextTokens() int {
-	if m.cfg.PreserveUserMessages != nil && m.cfg.PreserveUserMessages.MaxTokens > 0 {
-		return m.cfg.PreserveUserMessages.MaxTokens
+func getUserMessageContextTokens[M adk.MessageType](cfg *TypedConfig[M]) int {
+	if cfg.PreserveUserMessages != nil && cfg.PreserveUserMessages.MaxTokens > 0 {
+		return cfg.PreserveUserMessages.MaxTokens
 	}
-	return m.getTriggerContextTokens() / 3
+	return getTriggerContextTokens(cfg) / 3
 }
 
 func (m *TypedMiddleware[M]) emitEvent(ctx context.Context, action *TypedCustomizedAction[M]) error {
@@ -562,7 +522,7 @@ func estimateTokenBytes(tokens int) int {
 
 func (m *TypedMiddleware[M]) summarize(ctx context.Context, originalMsgs []M) (M, []M, error) {
 	var zero M
-	_, contextMsgs := m.splitSystemAndContextMsgs(originalMsgs)
+	_, contextMsgs := splitSystemAndContextMsgs(originalMsgs)
 
 	modelInput, err := m.buildSummarizationModelInput(ctx, originalMsgs, contextMsgs)
 	if err != nil {
@@ -582,7 +542,7 @@ func (m *TypedMiddleware[M]) summarize(ctx context.Context, originalMsgs []M) (M
 	return rawSummary, modelInput, nil
 }
 
-func (m *TypedMiddleware[M]) splitSystemAndContextMsgs(msgs []M) ([]M, []M) {
+func splitSystemAndContextMsgs[M adk.MessageType](msgs []M) ([]M, []M) {
 	var systemMsgs []M
 	for _, msg := range msgs {
 		if isSystemRole(msg) {
@@ -710,49 +670,113 @@ func (m *TypedMiddleware[M]) getModelInstructions() (M, M) {
 	return makeSystemMsg[M](getSystemInstruction()), makeUserMsg[M](userInstruction)
 }
 
-func (m *TypedMiddleware[M]) postProcessSummary(ctx context.Context, contextMsgs []M, summary M) (M, error) {
-	content := getUserMsgTextContent(summary)
+func buildInternalFinalizer[M adk.MessageType](cfg *TypedConfig[M]) TypedFinalizeFunc[M] {
+	preserveEnabled := cfg.PreserveUserMessages == nil || cfg.PreserveUserMessages.Enabled
 
-	if m.cfg.PreserveUserMessages == nil || m.cfg.PreserveUserMessages.Enabled {
-		maxUserMsgTokens := m.getUserMessageContextTokens()
+	return func(ctx context.Context, originalMessages []M, rawSummary M) ([]M, error) {
+		systemMsgs, contextMsgs := splitSystemAndContextMsgs(originalMessages)
 
-		var filter TypedUserMessageFilterFunc[M]
-		if m.cfg.PreserveUserMessages != nil {
-			filter = m.cfg.PreserveUserMessages.Filter
+		var (
+			maxUserMsgTokens int
+			filter           TypedUserMessageFilterFunc[M]
+		)
+
+		if preserveEnabled {
+			maxUserMsgTokens = getUserMessageContextTokens(cfg)
+			if cfg.PreserveUserMessages != nil {
+				filter = cfg.PreserveUserMessages.Filter
+			}
 		}
 
+		processed, err := postProcessSummary(ctx, &postProcessSummaryParams[M]{
+			contextMsgs:      contextMsgs,
+			summaryContent:   getAssistantTextContent(rawSummary),
+			preserveEnabled:  preserveEnabled,
+			maxUserMsgTokens: maxUserMsgTokens,
+			filter:           filter,
+			tokenCounter:     cfg.TokenCounter,
+			transcriptPath:   cfg.TranscriptFilePath,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		return append(systemMsgs, processed), nil
+	}
+}
+
+func getAssistantTextContent[M adk.MessageType](msg M) string {
+	switch r := any(msg).(type) {
+	case *schema.Message:
+		var parts []string
+		for _, part := range r.AssistantGenMultiContent {
+			if part.Type == schema.ChatMessagePartTypeText && part.Text != "" {
+				parts = append(parts, part.Text)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+		return r.Content
+	case *schema.AgenticMessage:
+		var parts []string
+		for _, block := range r.ContentBlocks {
+			if block != nil && block.AssistantGenText != nil {
+				parts = append(parts, block.AssistantGenText.Text)
+			}
+		}
+		return strings.Join(parts, "\n")
+	default:
+		return ""
+	}
+}
+
+type postProcessSummaryParams[M adk.MessageType] struct {
+	contextMsgs      []M
+	summaryContent   string
+	preserveEnabled  bool
+	maxUserMsgTokens int
+	filter           TypedUserMessageFilterFunc[M]
+	tokenCounter     TypedTokenCounterFunc[M]
+	transcriptPath   string
+}
+
+func postProcessSummary[M adk.MessageType](ctx context.Context, p *postProcessSummaryParams[M]) (M, error) {
+	content := p.summaryContent
+
+	if p.preserveEnabled && len(p.contextMsgs) > 0 {
 		newContent, err := replaceUserMessagesInSummary(ctx, &replaceUserMessagesInSummaryParams[M]{
-			contextMsgs:  contextMsgs,
-			summaryText:  content,
-			maxTokens:    maxUserMsgTokens,
-			filter:       filter,
-			tokenCounter: m.cfg.TokenCounter,
+			contextMsgs:      p.contextMsgs,
+			summaryText:      content,
+			maxUserMsgTokens: p.maxUserMsgTokens,
+			filter:           p.filter,
+			tokenCounter:     p.tokenCounter,
 		})
 		if err != nil {
 			var zero M
 			return zero, fmt.Errorf("failed to populate user messages in summary: %w", err)
 		}
-
 		content = newContent
 	}
 
-	if path := m.cfg.TranscriptFilePath; path != "" {
-		content = appendSection(content, fmt.Sprintf(getTranscriptPathInstruction(), path))
+	if p.transcriptPath != "" {
+		content = appendSection(content, fmt.Sprintf(getTranscriptPathInstruction(), p.transcriptPath))
 	}
 
 	content = appendSection(getSummaryPreamble(), content)
+	content = appendSection(content, getContinueInstruction())
 
-	newSummary := overwriteMsgContent(summary, content, getContinueInstruction())
+	newSummary := newTypedSummaryMessage[M](content)
 
 	return newSummary, nil
 }
 
 type replaceUserMessagesInSummaryParams[M adk.MessageType] struct {
-	contextMsgs  []M
-	summaryText  string
-	maxTokens    int
-	filter       TypedUserMessageFilterFunc[M]
-	tokenCounter TypedTokenCounterFunc[M]
+	contextMsgs      []M
+	summaryText      string
+	maxUserMsgTokens int
+	filter           TypedUserMessageFilterFunc[M]
+	tokenCounter     TypedTokenCounterFunc[M]
 }
 
 func replaceUserMessagesInSummary[M adk.MessageType](ctx context.Context, p *replaceUserMessagesInSummaryParams[M]) (string, error) {
@@ -801,7 +825,7 @@ func replaceUserMessagesInSummary[M adk.MessageType](ctx context.Context, p *rep
 				return "", fmt.Errorf("failed to count tokens: %w", err)
 			}
 
-			remaining := p.maxTokens - totalTokens
+			remaining := p.maxUserMsgTokens - totalTokens
 			if tokens <= remaining {
 				totalTokens += tokens
 				selected = append(selected, msg)
@@ -1323,35 +1347,4 @@ func defaultTypedTrimUserMessage[M adk.MessageType](msg M, remainingTokens int) 
 	}
 
 	return makeUserMsg[M](trimmed)
-}
-
-func overwriteMsgContent[M adk.MessageType](msg M, summaryContent, continueInstruction string) M {
-	switch m := any(msg).(type) {
-	case *schema.Message:
-		copied := *m
-		copied.Role = schema.User
-		copied.Content = ""
-		copied.AssistantGenMultiContent = nil
-		copied.UserInputMultiContent = []schema.MessageInputPart{
-			{
-				Type: schema.ChatMessagePartTypeText,
-				Text: summaryContent,
-			},
-			{
-				Type: schema.ChatMessagePartTypeText,
-				Text: continueInstruction,
-			},
-		}
-		return any(&copied).(M)
-	case *schema.AgenticMessage:
-		copied := *m
-		copied.Role = schema.AgenticRoleTypeUser
-		copied.ContentBlocks = []*schema.ContentBlock{
-			schema.NewContentBlock(&schema.UserInputText{Text: summaryContent}),
-			schema.NewContentBlock(&schema.UserInputText{Text: continueInstruction}),
-		}
-		return any(&copied).(M)
-	default:
-		panic("unreachable")
-	}
 }

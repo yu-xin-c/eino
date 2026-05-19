@@ -1177,7 +1177,7 @@ func TestPopulateUserMessagesInternal(t *testing.T) {
 		result, err := replaceUserMessagesInSummary(ctx, &replaceUserMessagesInSummaryParams[*schema.Message]{
 			contextMsgs: msgs,
 			summaryText: summary,
-			maxTokens:   1000,
+			maxUserMsgTokens:   1000,
 		})
 		assert.NoError(t, err)
 		assert.Contains(t, result, "msg1")
@@ -1208,7 +1208,7 @@ func TestPopulateUserMessagesInternal(t *testing.T) {
 		result, err := replaceUserMessagesInSummary(ctx, &replaceUserMessagesInSummaryParams[*schema.Message]{
 			contextMsgs: msgs,
 			summaryText: summary,
-			maxTokens:   1000,
+			maxUserMsgTokens:   1000,
 			filter: func(ctx context.Context, msg adk.Message) (bool, error) {
 				return msg.Content == "keep_me", nil
 			},
@@ -1228,7 +1228,7 @@ func TestPopulateUserMessagesInternal(t *testing.T) {
 		_, err := replaceUserMessagesInSummary(ctx, &replaceUserMessagesInSummaryParams[*schema.Message]{
 			contextMsgs: msgs,
 			summaryText: "summary",
-			maxTokens:   1000,
+			maxUserMsgTokens:   1000,
 			filter: func(ctx context.Context, msg adk.Message) (bool, error) {
 				return false, errors.New("filter error")
 			},
@@ -1246,7 +1246,7 @@ func TestPopulateUserMessagesInternal(t *testing.T) {
 		result, err := replaceUserMessagesInSummary(ctx, &replaceUserMessagesInSummaryParams[*schema.Message]{
 			contextMsgs: msgs,
 			summaryText: summary,
-			maxTokens:   1000,
+			maxUserMsgTokens:   1000,
 		})
 		assert.NoError(t, err)
 		assert.Equal(t, summary, result)
@@ -1275,7 +1275,7 @@ func TestPopulateUserMessagesInternal(t *testing.T) {
 		result, err := replaceUserMessagesInSummary(ctx, &replaceUserMessagesInSummaryParams[*schema.Message]{
 			contextMsgs: msgs,
 			summaryText: summary,
-			maxTokens:   1000,
+			maxUserMsgTokens:   1000,
 		})
 		assert.NoError(t, err)
 		assert.Contains(t, result, "regular message")
@@ -1291,7 +1291,7 @@ func TestPopulateUserMessagesInternal(t *testing.T) {
 		_, err := replaceUserMessagesInSummary(ctx, &replaceUserMessagesInSummaryParams[*schema.Message]{
 			contextMsgs: msgs,
 			summaryText: "summary",
-			maxTokens:   1000,
+			maxUserMsgTokens:   1000,
 			tokenCounter: func(ctx context.Context, input *TokenCounterInput) (int, error) {
 				return 0, errors.New("count error")
 			},
@@ -1313,7 +1313,7 @@ func TestPopulateUserMessagesInternal(t *testing.T) {
 		result, err := replaceUserMessagesInSummary(ctx, &replaceUserMessagesInSummaryParams[*schema.Message]{
 			contextMsgs: msgs,
 			summaryText: summary,
-			maxTokens:   1000,
+			maxUserMsgTokens:   1000,
 		})
 		assert.NoError(t, err)
 		assert.Equal(t, summary, result)
@@ -1483,21 +1483,16 @@ func TestPostProcessSummary(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("with transcript path", func(t *testing.T) {
-		mw := &TypedMiddleware[*schema.Message]{
-			cfg: &Config{
-				TranscriptFilePath: "/path/to/transcript.txt",
-			},
-		}
-
-		summary := &schema.Message{
-			Role:    schema.User,
-			Content: "summary content",
-		}
-
-		result, err := mw.postProcessSummary(ctx, []adk.Message{}, summary)
+		result, err := postProcessSummary(ctx, &postProcessSummaryParams[*schema.Message]{
+			contextMsgs:      []adk.Message{},
+			summaryContent:   "summary content",
+			preserveEnabled:  false,
+			maxUserMsgTokens: 0,
+			transcriptPath:   "/path/to/transcript.txt",
+		})
 		assert.NoError(t, err)
-		assert.Len(t, result.UserInputMultiContent, 2)
-		assert.Contains(t, result.UserInputMultiContent[0].Text, "/path/to/transcript.txt")
+		assert.Contains(t, result.Content, "/path/to/transcript.txt")
+		assert.Contains(t, result.Content, getContinueInstruction())
 	})
 }
 
@@ -1520,7 +1515,7 @@ func TestPopulateUserMessages_FilterRemovesAll(t *testing.T) {
 	result, err := replaceUserMessagesInSummary(ctx, &replaceUserMessagesInSummaryParams[*schema.Message]{
 		contextMsgs: msgs,
 		summaryText: summary,
-		maxTokens:   1000,
+		maxUserMsgTokens:   1000,
 		filter: func(ctx context.Context, msg adk.Message) (bool, error) {
 			return false, nil
 		},
@@ -1661,11 +1656,11 @@ func TestGetFailoverModel(t *testing.T) {
 
 func TestHelperBranches(t *testing.T) {
 	t.Run("get user message context tokens", func(t *testing.T) {
-		mw := &TypedMiddleware[*schema.Message]{cfg: &Config{Trigger: &TriggerCondition{ContextTokens: 90}}}
-		assert.Equal(t, 30, mw.getUserMessageContextTokens())
+		cfg := &Config{Trigger: &TriggerCondition{ContextTokens: 90}}
+		assert.Equal(t, 30, getUserMessageContextTokens(cfg))
 
-		mw.cfg.PreserveUserMessages = &PreserveUserMessages{MaxTokens: 12}
-		assert.Equal(t, 12, mw.getUserMessageContextTokens())
+		cfg.PreserveUserMessages = &PreserveUserMessages{MaxTokens: 12}
+		assert.Equal(t, 12, getUserMessageContextTokens(cfg))
 	})
 
 	t.Run("should failover branches", func(t *testing.T) {
@@ -2136,55 +2131,19 @@ func testSummarizationHelpers[M adk.MessageType](t *testing.T) {
 		assert.Equal(t, "user input", getUserMsgTextContent(msg))
 	})
 
-	t.Run("overwriteMsgContent", func(t *testing.T) {
-		msg := smakeUserMsg[M]("original")
-		msg = overwriteMsgContent(msg, "summary part", "continue part")
+	t.Run("newTypedSummaryMessage", func(t *testing.T) {
+		msg := newTypedSummaryMessage[M]("summary content")
+
+		assert.True(t, isUserRole(msg))
 
 		switch m := any(msg).(type) {
-		case *schema.Message:
-			require.Len(t, m.UserInputMultiContent, 2)
-			assert.Equal(t, "summary part", m.UserInputMultiContent[0].Text)
-			assert.Equal(t, "continue part", m.UserInputMultiContent[1].Text)
-			assert.Empty(t, m.Content)
-		case *schema.AgenticMessage:
-			require.Len(t, m.ContentBlocks, 2)
-			assert.Equal(t, "summary part", m.ContentBlocks[0].UserInputText.Text)
-			assert.Equal(t, "continue part", m.ContentBlocks[1].UserInputText.Text)
-		}
-	})
-
-	t.Run("overwriteMsgContent sets role to user when input is assistant", func(t *testing.T) {
-		msg := smakeAssistantMsg[M]("assistant response")
-		result := overwriteMsgContent(msg, "summary", "continue")
-
-		assert.True(t, isUserRole(result))
-
-		switch m := any(result).(type) {
 		case *schema.Message:
 			assert.Equal(t, schema.User, m.Role)
-			require.Len(t, m.UserInputMultiContent, 2)
-			assert.Equal(t, "summary", m.UserInputMultiContent[0].Text)
-			assert.Equal(t, "continue", m.UserInputMultiContent[1].Text)
+			assert.Equal(t, "summary content", m.Content)
 		case *schema.AgenticMessage:
 			assert.Equal(t, schema.AgenticRoleTypeUser, m.Role)
-			require.Len(t, m.ContentBlocks, 2)
-			assert.Equal(t, "summary", m.ContentBlocks[0].UserInputText.Text)
-			assert.Equal(t, "continue", m.ContentBlocks[1].UserInputText.Text)
-		}
-	})
-
-	t.Run("overwriteMsgContent does not mutate original message", func(t *testing.T) {
-		msg := smakeAssistantMsg[M]("original content")
-		_ = overwriteMsgContent(msg, "new summary", "new continue")
-
-		switch m := any(msg).(type) {
-		case *schema.Message:
-			assert.Equal(t, schema.Assistant, m.Role)
-			assert.Equal(t, "original content", m.Content)
-		case *schema.AgenticMessage:
-			assert.Equal(t, schema.AgenticRoleTypeAssistant, m.Role)
 			require.Len(t, m.ContentBlocks, 1)
-			assert.Equal(t, "original content", m.ContentBlocks[0].AssistantGenText.Text)
+			assert.Equal(t, "summary content", m.ContentBlocks[0].UserInputText.Text)
 		}
 	})
 }
